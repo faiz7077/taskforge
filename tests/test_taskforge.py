@@ -175,3 +175,190 @@ def test_pipeline_end_to_end(tmp_path, sandbox):
     assert json.loads(golden.stdout)["reward"] == 1.0
     starter = subprocess.run([str(env / "run_tests.sh")], capture_output=True, text=True, check=True)
     assert json.loads(starter.stdout)["reward"] == 0.0
+
+
+# --- TPM budget and clarify stage ------------------------------------------------
+
+def test_completion_budget_fits_tokens_per_minute_limit():
+    from taskforge.llm import GroqLLM, LLMError
+
+    llm = GroqLLM("m", api_key="x", cache_dir=None, max_tokens=8192, tpm_limit=8000)
+    budget = llm._completion_budget([{"role": "user", "content": "a" * 4500}])
+    assert 1024 <= budget < 8000 - 1500          # prompt + completion must fit under the limit
+    assert GroqLLM("m", api_key="x", cache_dir=None, max_tokens=8192)._completion_budget([]) == 8192
+    with pytest.raises(LLMError):
+        llm._completion_budget([{"role": "user", "content": "a" * 30000}])
+
+
+SLUG = {
+    "family": "string-parsing",
+    "entry_point": "slug",
+    "prompt": "Implement `slug(s)`: return the words of `s`, lowercased and joined by '-'.",
+    "starter_code": 'def slug(s: str) -> str:\n    """Slugify."""\n    raise NotImplementedError\n',
+    "golden_solution": 'def slug(s):\n    if not s.split():\n        raise ValueError("no words")\n'
+                       '    return "-".join(s.lower().split())\n',
+    "tests": "from solution import slug\n"
+             "def test_basic():\n    assert slug('Hello World') == 'hello-world'\n"
+             "def test_single():\n    assert slug('A') == 'a'\n"
+             "def test_spaces():\n    assert slug('  a   b ') == 'a-b'\n"
+             "def test_case():\n    assert slug('ABC def') == 'abc-def'\n"
+             "def test_three():\n    assert slug('x y z') == 'x-y-z'\n"
+             "def test_empty_raises():\n    try:\n        slug('   ')\n    except ValueError:\n        return\n"
+             "    assert False, 'expected ValueError'\n",
+}
+NEAR_MISS = 'def slug(s):\n    return "-".join(s.lower().split())\n'   # never raises: fails test_empty_raises only
+
+
+class ClarifyLLM:
+    """The prompt never says empty input raises; every attempt nearly passes until it does."""
+
+    def __init__(self, model):
+        from taskforge.llm import Usage
+        self.model, self.usage = model, Usage()
+
+    async def aclose(self):
+        pass
+
+    async def complete(self, messages, *, temperature=0.7, cache_key=None, purpose=""):
+        from taskforge.llm import Completion
+        if purpose == "generate":
+            return Completion(render_tagged(SLUG))
+        if purpose == "clarify":
+            return Completion(f"<prompt>{SLUG['prompt']} Raise ValueError if `s` contains no words.</prompt>")
+        if purpose == "solve":
+            stated = "ValueError" in messages[-1]["content"]
+            attempt = int(cache_key.rsplit(":", 1)[-1])
+            code = SLUG["golden_solution"] if stated and attempt < 2 else NEAR_MISS
+            return Completion(f"```python\n{code}```")
+        raise AssertionError(purpose)
+
+
+def test_clarify_rescues_an_underspecified_task(tmp_path, sandbox):
+    cfg = Config(n=1, attempts=10, out_dir=tmp_path, run_name="clarify", max_harden=0)
+    report = run(run_pipeline(cfg, ClarifyLLM("g"), ClarifyLLM("t"), sandbox))
+    rates = {s["entry_point"] + ("*" if s["clarified_from"] else ""): s for s in report["solve_rates"].values()}
+    assert rates["slug"]["status"] == "drop_unsolved"            # 0/10, but 5/6 tests every time
+    assert rates["slug*"]["solve_rate"] == 0.2 and rates["slug*"]["status"] == "ship"
+    assert report["clarify"] == {"attempted": 1, "valid": 1, "shipped": 1}
+    assert report["funnel"]["shipped"] == 1
+
+
+# --- review, grading, warehouse, Claude backend -------------------------------------
+
+class StubJudge:
+    """Returns canned judge replies keyed by purpose."""
+
+    model = "stub-judge"
+
+    def __init__(self, reply):
+        self.reply = reply
+
+    async def complete(self, messages, *, temperature=0.0, cache_key=None, purpose=""):
+        from taskforge.llm import Completion
+        return Completion(self.reply(messages, purpose))
+
+    async def aclose(self):
+        pass
+
+
+@pytest.fixture
+def fake_run(tmp_path, sandbox):
+    cfg = Config(n=8, attempts=10, out_dir=tmp_path, run_name="r1")
+    run(run_pipeline(cfg, FakeLLM("g"), FakeLLM("target"), sandbox))
+    return tmp_path / "r1"
+
+
+def test_cohen_kappa():
+    from taskforge.review import cohen_kappa
+    assert cohen_kappa(["pass", "fail", "pass"], ["pass", "fail", "pass"]) == 1.0
+    assert cohen_kappa(["pass", "fail"], ["fail", "pass"]) == -1.0
+    # ordinal: off-by-one disagreements cost less with quadratic weights
+    assert cohen_kappa(["0", "1", "2", "2"], ["0", "2", "2", "1"], "quadratic") > \
+        cohen_kappa(["0", "1", "2", "2"], ["0", "2", "2", "1"])
+
+
+def test_grading_round_trip(fake_run, tmp_path):
+    import csv
+    from taskforge import review
+
+    out = tmp_path / "grading"
+    info = review.make_grading_sheet(fake_run, out, n=10)
+    assert info["items"] == 10 and 0 < info["passing"] < 10      # balanced sample
+    key = [json.loads(line) for line in (out / "answer_key.jsonl").read_text().splitlines()]
+
+    judge = StubJudge(lambda m, p: '<grade>{"correctness": 2, "edge_cases": 1, "spec_adherence": 2, '
+                                   '"readability": 2, "verdict": "pass", "notes": "ok"}</grade>')
+    assert run(review.ai_grade(out, judge))["graded"] == 10
+
+    # a "human" who agrees with the hidden tests every time
+    with open(out / "human_grades.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, review.SHEET_COLUMNS)
+        w.writeheader()
+        for k in key:
+            w.writerow({"item_id": k["item_id"], "task_id": k["task_id"], "correctness": 2, "edge_cases": 2,
+                        "spec_adherence": 2, "readability": 2,
+                        "verdict": "pass" if k["passed_hidden_tests"] else "fail"})
+    r = review.agreement_report(out)
+    assert r["human_vs_hidden_tests"] == 1.0
+    assert r["ai_vs_hidden_tests"] == r["verdict_agreement"] == info["passing"] / 10
+    assert len(r["disagreements"]) == 10 - info["passing"]
+    assert (out / "agreement.md").exists()
+
+
+def test_audit_flags_unstated_rules(fake_run, tmp_path):
+    from taskforge import review
+
+    def reply(messages, purpose):
+        return ('<audit>{"tests": [{"name": "test_a", "follows": true, "rule": "r", "gap": ""}, '
+                '{"name": "test_b", "follows": false, "rule": "r", "gap": "not stated"}], "summary": "s"}</audit>')
+
+    r = run(review.audit_dataset(fake_run / "dataset.jsonl", StubJudge(reply), tmp_path / "audit.jsonl"))
+    assert r["audited"] == r["tasks"] >= 1 and r["fair"] == 0 and len(r["flagged"]) == r["tasks"]
+
+
+def test_review_templates(fake_run, tmp_path):
+    from taskforge.review import write_review_templates
+    paths = write_review_templates(fake_run, tmp_path / "reviews")
+    assert paths and all("Reviewer notes" in Path(p).read_text() for p in paths)
+
+
+def test_warehouse_loads_runs(fake_run, tmp_path):
+    from taskforge import warehouse
+    db = tmp_path / "w.duckdb"
+    counts = warehouse.load(fake_run.parent, db)
+    assert counts["runs"] == 1 and counts["tasks"] >= 8 and counts["attempts"] > 0
+    sql = (Path(__file__).resolve().parent.parent / "sql" / "analysis.sql").read_text()
+    for block in sql.split("-- name: ")[1:]:
+        warehouse.query(db, block.split("\n", 1)[1])              # every analysis query runs
+    _, rows = warehouse.query(db, "SELECT shipped FROM runs")
+    assert rows[0][0] >= 1
+
+
+def test_claude_backend_maps_messages():
+    from types import SimpleNamespace
+    from taskforge.claude import ClaudeLLM
+    from taskforge.llm import LLMError
+
+    calls = []
+
+    class FakeMessages:
+        def __init__(self, stop="end_turn"):
+            self.stop = stop
+
+        async def create(self, **kw):
+            calls.append(kw)
+            return SimpleNamespace(stop_reason=self.stop,
+                                   content=[SimpleNamespace(type="thinking"), SimpleNamespace(type="text", text="hi")],
+                                   usage=SimpleNamespace(input_tokens=5, output_tokens=7))
+
+    def client(stop="end_turn"):
+        return SimpleNamespace(beta=SimpleNamespace(messages=FakeMessages(stop)), close=None)
+
+    llm = ClaudeLLM(cache_dir=None, client=client())
+    out = run(llm.complete([{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]))
+    assert out.text == "hi" and llm.usage.completion_tokens == 7
+    kw = calls[0]
+    assert kw["system"] == "S" and kw["messages"] == [{"role": "user", "content": "U"}]
+    assert "temperature" not in kw and kw["model"] == "claude-opus-5-5" and kw["fallbacks"] == "default"
+    with pytest.raises(LLMError):
+        run(ClaudeLLM(cache_dir=None, client=client("refusal")).complete([{"role": "user", "content": "U"}]))
