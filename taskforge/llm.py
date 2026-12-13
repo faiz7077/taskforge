@@ -159,9 +159,12 @@ class GroqLLM:
         for attempt in range(self.max_retries + 1):
             retry_after = None
             try:
-                resp = await self._client.post(self.URL, json=payload, headers=headers)
-            except httpx.TransportError as e:
-                last_error = e
+                # Hard deadline: httpx's timeouts are per read, so a connection that trickles
+                # bytes (or stalls mid-response) can otherwise hang a whole run.
+                resp = await asyncio.wait_for(
+                    self._client.post(self.URL, json=payload, headers=headers), self._timeout)
+            except (httpx.TransportError, asyncio.TimeoutError) as e:
+                last_error = e if isinstance(e, httpx.TransportError) else LLMError("request exceeded deadline")
             else:
                 if resp.status_code == 200:
                     return resp.json()
