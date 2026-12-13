@@ -47,19 +47,54 @@ Details:
 Fix the task so it passes, keeping it hard and fair. If tests are wrong, fix the tests; if the golden solution is wrong, fix the solution; if tests are too weak, add discriminating tests.
 Reply with the COMPLETE task again using exactly the same tags."""
 
-HARDEN = """The target model solved this task in {rate:.0%} of attempts. That is too easy: we need 10-30%.
+HARDEN = """Here is a Python coding task that is too easy: the target model solved it in {rate:.0%} of attempts. We need 10-30%.
 
-One of its PASSING solutions:
+Current prompt:
+<current_prompt>
+{prompt}
+</current_prompt>
+
+Current golden solution:
+```python
+{golden}
+```
+
+One of the target model's PASSING solutions:
 ```python
 {solution}
 ```
 
-Write a HARDER version of the task so that this solution (and solutions like it) FAIL, while the task stays fair:
+Write a HARDER version of the task so that this passing solution (and solutions like it) FAIL, while the task stays fair:
 - Every new rule must be stated explicitly in the prompt. No hidden requirements, no vagueness.
-- Add difficulty through interacting rules, tricky-but-specified edge cases, stricter error handling or state that must be tracked carefully. Look at the passing solution and target what a quick solver gets wrong.
-- Keep it self-contained, standard library only, one function. You may rename the function if its contract changes.
-- Update the golden solution and add tests for every new rule; the passing solution above must fail at least one test.
-Reply with the COMPLETE new task using exactly the same tags."""
+- Add difficulty through interacting rules, tricky-but-specified edge cases, stricter error handling or state that must be tracked carefully. Target what a quick solver gets wrong.
+- Python 3.11, standard library only, one top-level function. You may rename it if its contract changes.
+- <starter_code>: only the signature, a one-line docstring and `raise NotImplementedError`.
+- <tests>: 8-15 plain test_* functions with bare `assert`, beginning with `from solution import <entry_point>`; no pytest, randomness, time, I/O or network; check exceptions with try/except. The passing solution above must fail at least one test.
+- Keep the golden solution and tests compact.
+
+Reply with exactly these tags and nothing else:
+<entry_point>function_name</entry_point>
+<prompt>task statement (markdown)</prompt>
+<starter_code>...</starter_code>
+<golden_solution>...</golden_solution>
+<tests>...</tests>"""
+
+CLARIFY = """The target model attempted this task {attempts} times and solved it {rate:.0%} of the time.
+Most attempts passed most tests, but these tests failed again and again:
+{failing}
+
+Example of a failing attempt:
+```python
+{attempt}
+```
+
+A test that fails this consistently usually checks a rule the prompt does not state clearly.
+Rewrite ONLY the <prompt> so that every rule those tests check is stated explicitly and unambiguously.
+- Do not change the function name, signature, tests or golden solution.
+- State behaviour, not algorithms: do not include code or say how to implement it.
+- Keep every existing rule; the task should stay hard, only fair.
+Reply with exactly one tag and nothing else:
+<prompt>the complete revised task statement (markdown)</prompt>"""
 
 _TAG_RE = {name: re.compile(rf"<{name}>\s*(.*?)\s*</{name}>", re.S) for name in REQUIRED_FIELDS}
 _FENCE_RE = re.compile(r"^```[a-zA-Z]*\n(.*?)\n?```$", re.S)
@@ -123,11 +158,32 @@ class Generator:
 
     async def harden(self, task: Task, passing_solution: str, solve_rate: float) -> Task:
         """Rewrite a too-easy task using one of the target model's passing solutions."""
-        messages = self._followup(task, HARDEN.format(rate=solve_rate, solution=passing_solution[:6000]))
+        # Compact on purpose: no old tests or generation instructions, so the completion budget
+        # under a tokens-per-minute limit is spent on the new task, not lost to a truncated reply.
+        messages = [
+            {"role": "system", "content": SYSTEM},
+            {"role": "user", "content": HARDEN.format(rate=solve_rate, prompt=task.prompt,
+                                                      golden=task.golden_solution, solution=passing_solution[:4000])},
+        ]
         completion = await self.llm.complete(
-            messages, temperature=0.7, cache_key=f"harden:{task.task_id}", purpose="harden"
+            messages, temperature=0.7, cache_key=f"harden:{task.task_id}", purpose="harden", effort="low"
         )
         parts = parse_tagged(completion.text)
+        return Task.create(task.family, parts, {**task.metadata, "repairs": 0})
+
+    async def clarify(self, task: Task, failing: list[tuple[str, int]], attempt_code: str) -> Task:
+        """Rewrite only the prompt of a near-miss unsolved task so the rules its tests check are stated."""
+        ev = task.evaluation
+        failing_text = "\n".join(f"- {name} (failed in {count} of {ev['attempts']} attempts)" for name, count in failing)
+        messages = self._followup(task, CLARIFY.format(
+            attempts=ev["attempts"], rate=ev["solve_rate"], failing=failing_text, attempt=attempt_code[:3000]))
+        completion = await self.llm.complete(
+            messages, temperature=0.3, cache_key=f"clarify:{task.task_id}", purpose="clarify"
+        )
+        m = _TAG_RE["prompt"].search(completion.text)
+        if not m or not m.group(1).strip():
+            raise GenerationError("missing <prompt>")
+        parts = {**task.to_dict(), "prompt": m.group(1).strip()}
         return Task.create(task.family, parts, {**task.metadata, "repairs": 0})
 
     async def repair(self, task: Task, reason: str, details: str) -> Task:

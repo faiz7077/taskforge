@@ -74,6 +74,7 @@ class GroqLLM:
         timeout: float = 180.0,
         max_tokens: int = 8192,
         reasoning_effort: str | None = None,
+        tpm_limit: int | None = None,
     ):
         self.model = model
         self.api_key = api_key or os.environ.get("GROQ_API_KEY")
@@ -83,6 +84,7 @@ class GroqLLM:
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.max_tokens = max_tokens
         self.reasoning_effort = reasoning_effort
+        self.tpm_limit = tpm_limit
         self.usage = Usage()
         self._sem = asyncio.Semaphore(concurrency)
         self._timeout = timeout
@@ -92,6 +94,18 @@ class GroqLLM:
         if self._client:
             await self._client.aclose()
             self._client = None
+
+    def _completion_budget(self, messages: list[dict]) -> int:
+        """Groq counts prompt + requested completion against the tokens-per-minute limit,
+        so a long prompt with a large max_completion_tokens is refused outright (HTTP 413).
+        Shrink the completion allowance to fit instead."""
+        if not self.tpm_limit:
+            return self.max_tokens
+        est_prompt = len(json.dumps(messages, ensure_ascii=False)) // 3  # conservative chars/token
+        budget = self.tpm_limit - est_prompt - 300
+        if budget < 1024:
+            raise LLMError(f"request too large for the {self.tpm_limit} tokens/min limit (~{est_prompt} prompt tokens)")
+        return min(self.max_tokens, budget)
 
     def _cache_path(self, payload: dict, cache_key: str | None) -> Path | None:
         if not self.cache_dir:
@@ -106,15 +120,16 @@ class GroqLLM:
         temperature: float = 0.7,
         cache_key: str | None = None,
         purpose: str = "",
+        effort: str | None = None,
     ) -> Completion:
         payload = {
             "model": self.model,
             "messages": messages,
             "temperature": temperature,
-            "max_completion_tokens": self.max_tokens,
+            "max_completion_tokens": self._completion_budget(messages),
         }
-        if self.reasoning_effort:
-            payload["reasoning_effort"] = self.reasoning_effort
+        if effort or self.reasoning_effort:
+            payload["reasoning_effort"] = effort or self.reasoning_effort
 
         path = self._cache_path(payload, cache_key)
         if path and path.exists():
@@ -124,9 +139,13 @@ class GroqLLM:
 
         async with self._sem:
             data = await self._post(payload)
-        text = data["choices"][0]["message"].get("content") or ""
+        choice = data["choices"][0]
+        text = choice["message"].get("content") or ""
         usage = data.get("usage") or {}
         self.usage.add(usage)
+        if choice.get("finish_reason") == "length":
+            # not cached: a cut-off answer must not be replayed on the next run
+            raise LLMError(f"output truncated at {payload['max_completion_tokens']} completion tokens")
         if path:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps({"text": text, "usage": usage}))
@@ -191,7 +210,7 @@ class FakeLLM:
                 return entry
         raise LLMError("FakeLLM: no bank entry matches this request")
 
-    async def complete(self, messages, *, temperature=0.7, cache_key=None, purpose="") -> Completion:
+    async def complete(self, messages, *, temperature=0.7, cache_key=None, purpose="", effort=None) -> Completion:
         from .generate import render_tagged
 
         self.usage.add({"prompt_tokens": 0, "completion_tokens": 0})
@@ -204,8 +223,11 @@ class FakeLLM:
             entry = self._entry_for(original)
             return Completion(render_tagged({**entry, **entry.get("repaired", {})}))
         if purpose == "harden":
-            entry = self._entry_for(messages[-2]["content"])
+            entry = self._entry_for(last)
             return Completion(render_tagged(entry.get("hardened", entry)))
+        if purpose == "clarify":
+            entry = self._entry_for(messages[-2]["content"])
+            return Completion(f"<prompt>\n{entry.get('clarified_prompt', entry['prompt'])}\n</prompt>")
         if purpose == "solve":
             entry = self._entry_for(last)
             roll = int(hashlib.sha256(str(cache_key).encode()).hexdigest(), 16) % 1000 / 1000

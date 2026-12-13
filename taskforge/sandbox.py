@@ -151,6 +151,28 @@ class DockerSandbox(_Sandbox):
     def __init__(self, *args, image: str = "python:3.11-slim", memory: str = "256m", cpus: str = "1", **kwargs):
         super().__init__(*args, **kwargs)
         self.image, self.memory, self.cpus = image, memory, cpus
+        self._image_ready: asyncio.Lock | None = None
+        self._pulled = False
+
+    async def _ensure_image(self) -> None:
+        """Pull the image once, before the first timed run: a cold pull inside a timed run
+        looks like a timeout and gets a correct task rejected."""
+        if self._pulled:
+            return
+        self._image_ready = self._image_ready or asyncio.Lock()
+        async with self._image_ready:
+            if self._pulled:
+                return
+            inspect = await asyncio.create_subprocess_exec(
+                "docker", "image", "inspect", self.image, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if await inspect.wait() != 0:
+                print(f"[sandbox] pulling {self.image} ...", file=sys.stderr)
+                pull = await asyncio.create_subprocess_exec(
+                    "docker", "pull", self.image, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                _, err = await pull.communicate()
+                if pull.returncode != 0:
+                    raise RuntimeError(f"docker pull {self.image} failed: {err.decode(errors='replace')[:200]}")
+            self._pulled = True
 
     @staticmethod
     def available() -> bool:
@@ -162,6 +184,7 @@ class DockerSandbox(_Sandbox):
             return False
 
     async def _exec(self, d: Path, nonce: str) -> RunResult:
+        await self._ensure_image()
         name = f"taskforge-{uuid.uuid4().hex[:12]}"
         cmd = [
             "docker", "run", "--rm", "-i", "--name", name,

@@ -20,17 +20,20 @@ from .validate import Validator
 
 DEFAULT_SEEDS = Path(__file__).resolve().parent.parent / "seeds" / "topics.json"
 HARDEN_LABELS = {"rewrite_harder", "drop_too_easy"}
+CLARIFY_LABELS = {"drop_unsolved", "rewrite_easier"}
 
 
 @dataclass
 class Config:
     n: int = 10
-    attempts: int = 5
+    attempts: int = 10
     out_dir: Path = Path("runs")
     run_name: str | None = None
     seeds_path: Path = DEFAULT_SEEDS
-    max_repairs: int = 1
+    max_repairs: int = 2
     max_harden: int = 2
+    clarify: bool = True
+    clarify_min_partial: float = 0.6
     gen_temperature: float = 0.9
     solve_temperature: float = 0.8
     band: tuple[float, float] = (0.10, 0.30)
@@ -66,6 +69,24 @@ async def run_pipeline(cfg: Config, gen_llm, solve_llm, sandbox) -> dict:
     failures: list[dict] = []
     repaired_ok = 0
 
+    async def validate_repairing(task: Task) -> tuple[Task, int | None]:
+        """Validate, sending failures back to the generator up to max_repairs times.
+        Returns (task, repair rounds used) or (task, None) if it never validated."""
+        for round_ in range(cfg.max_repairs + 1):
+            report = await validator.validate(task)
+            task.validation = report.to_dict()
+            if report.ok:
+                return task, round_
+            if round_ == cfg.max_repairs:
+                break
+            try:
+                task = await generator.repair(task, report.reason, report.details)
+            except (GenerationError, LLMError):
+                break
+        task.status = f"rejected:{report.reason}"
+        rejections[report.reason] += 1
+        return task, None
+
     async def build(i: int) -> Task | None:
         nonlocal repaired_ok
         seed = seeds[i % len(seeds)]
@@ -76,21 +97,10 @@ async def run_pipeline(cfg: Config, gen_llm, solve_llm, sandbox) -> dict:
             rejections[reason] += 1
             failures.append({"seed": seed, "variation": i, "reason": reason, "details": str(e)[:300]})
             return None
-        for round_ in range(cfg.max_repairs + 1):
-            report = await validator.validate(task)
-            task.validation = report.to_dict()
-            if report.ok:
-                task.status = "valid"
-                repaired_ok += round_ > 0
-                return task
-            if round_ == cfg.max_repairs:
-                break
-            try:
-                task = await generator.repair(task, report.reason, report.details)
-            except (GenerationError, LLMError):
-                break
-        task.status = f"rejected:{report.reason}"
-        rejections[report.reason] += 1
+        task, rounds = await validate_repairing(task)
+        if rounds is not None:
+            task.status = "valid"
+            repaired_ok += rounds > 0
         return task
 
     built = [t for t in await _gather("generate+validate", [build(i) for i in range(cfg.n)]) if t]
@@ -113,9 +123,54 @@ async def run_pipeline(cfg: Config, gen_llm, solve_llm, sandbox) -> dict:
 
     await evaluate_and_label("evaluate", unique)
 
+    # --- clarify: an unsolved task whose attempts nearly pass, failing the same tests each time,
+    # usually has a rule the prompt never states. Rewrite only the prompt; tests and golden stay.
+    def repeated_failures(task: Task) -> list[tuple[str, int]]:
+        failed = [r for r in task.evaluation.get("runs", []) if r.get("status") == "ok" and not r.get("solved")]
+        counts = Counter(name for r in failed for name in r.get("failing", []))
+        floor = max(2, len(failed) // 2)
+        return [(name, c) for name, c in counts.most_common(3) if c >= floor]
+
+    async def clarify_one(parent: Task) -> Task | None:
+        failing = repeated_failures(parent)
+        if not failing or (parent.evaluation.get("mean_partial_credit") or 0) < cfg.clarify_min_partial:
+            return None
+        attempt = next((r["code"] for r in parent.evaluation["runs"]
+                        if not r.get("solved") and r.get("code")), "")
+        try:
+            child = await generator.clarify(parent, failing, attempt)
+        except (GenerationError, LLMError) as e:
+            rejections["clarify_failed"] += 1
+            failures.append({"clarifying": parent.task_id, "reason": "clarify_failed",
+                             "details": f"{type(e).__name__}: {e}"[:300]})
+            return None
+        if child.prompt == parent.prompt:
+            return None
+        child.metadata.update(clarified_from=parent.task_id, clarified_tests=[n for n, _ in failing])
+        parent.metadata["clarified_into"] = child.task_id
+        report = await validator.validate(child)
+        child.validation = report.to_dict()
+        if not report.ok:
+            child.status = f"rejected:{report.reason}"
+            rejections[report.reason] += 1
+            return child
+        child.status = "valid"
+        return child
+
+    clarify_stats = {"attempted": 0, "valid": 0}
+    clarified: list[Task] = []
+    if cfg.clarify:
+        parents = [t for t in unique if t.status in CLARIFY_LABELS]
+        children = [c for c in await _gather("clarify", [clarify_one(p) for p in parents]) if c]
+        built.extend(children)
+        clarified = [c for c in children if c.status == "valid"]
+        clarify_stats.update(attempted=len(children), valid=len(clarified))
+        await evaluate_and_label("evaluate clarified", clarified)
+
     # --- harden loop: too-easy tasks are rewritten against the model's own passing solution
     async def harden_one(parent: Task, round_: int) -> Task | None:
-        solved = next((r["code"] for r in parent.evaluation.get("runs", []) if r.get("code")), None)
+        solved = next((r["code"] for r in parent.evaluation.get("runs", [])
+                       if r.get("solved") and r.get("code")), None)
         if solved is None:
             return None
         try:
@@ -126,28 +181,38 @@ async def run_pipeline(cfg: Config, gen_llm, solve_llm, sandbox) -> dict:
                              "details": f"{type(e).__name__}: {e}"[:300]})
             return None
         child.metadata.update(hardened_from=parent.task_id, harden_round=round_)
+        for attempt in range(cfg.max_repairs + 1):
+            child, rounds = await validate_repairing(child)
+            if rounds is None:
+                break
+            # Cheap check before spending model calls: the solution that beat the parent must now fail.
+            # If the function was renamed, alias it: a rename alone must not count as "harder".
+            probe = solved
+            if child.entry_point != parent.entry_point:
+                probe = f"{solved}\n\n{child.entry_point} = {parent.entry_point}\n"
+            previous = await sandbox.run(probe, child.tests)
+            if not previous.all_passed:
+                child.validation["checks"]["previous_solution_fails"] = f"pass ({previous.passed}/{previous.total})"
+                child.status = "valid"
+                break
+            if attempt == cfg.max_repairs:
+                child.status = "rejected:not_harder"
+                rejections["not_harder"] += 1
+                break
+            try:
+                child = await generator.repair(
+                    child, "not_harder",
+                    "The model's earlier passing solution still passes every test, so the task is not harder.\n"
+                    "Add explicitly stated rules, with tests, that this solution fails:\n" + solved[:2500])
+            except (GenerationError, LLMError):
+                child.status = "rejected:not_harder"
+                rejections["not_harder"] += 1
+                break
         parent.metadata["hardened_into"] = child.task_id
-        report = await validator.validate(child)
-        child.validation = report.to_dict()
-        if not report.ok:
-            child.status = f"rejected:{report.reason}"
-            rejections[report.reason] += 1
-            return child
-        # Cheap check before spending model calls: the solution that beat the parent must now fail.
-        # If the function was renamed, alias it: a rename alone must not count as "harder".
-        if child.entry_point != parent.entry_point:
-            solved = f"{solved}\n\n{child.entry_point} = {parent.entry_point}\n"
-        previous = await sandbox.run(solved, child.tests)
-        if previous.all_passed:
-            child.status = "rejected:not_harder"
-            rejections["not_harder"] += 1
-            return child
-        child.validation["checks"]["previous_solution_fails"] = f"pass ({previous.passed}/{previous.total})"
-        child.status = "valid"
         return child
 
     harden_stats = {"attempted": 0, "valid": 0}
-    current = unique
+    current = unique + clarified
     for round_ in range(1, cfg.max_harden + 1):
         parents = [t for t in current if t.status in HARDEN_LABELS]
         if not parents:
@@ -158,6 +223,7 @@ async def run_pipeline(cfg: Config, gen_llm, solve_llm, sandbox) -> dict:
         harden_stats["attempted"] += len(parents)
         harden_stats["valid"] += len(current)
         await evaluate_and_label(f"evaluate hardened {round_}", current)
+    clarify_stats["shipped"] = sum(t.status == "ship" and "clarified_from" in t.metadata for t in evaluated)
     harden_stats["shipped"] = sum(t.status == "ship" and "hardened_from" in t.metadata for t in evaluated)
 
     exported = export_run(run_dir, built)
@@ -175,12 +241,15 @@ async def run_pipeline(cfg: Config, gen_llm, solve_llm, sandbox) -> dict:
             "evaluated": sum(t.evaluation.get("solve_rate") is not None for t in evaluated),
             "shipped": exported["shipped"],
         },
+        "clarify": clarify_stats,
         "harden": harden_stats,
         "rejections": dict(rejections),
         "calibration": dict(labels),
         "solve_rates": {
             t.task_id: {"entry_point": t.entry_point, "solve_rate": t.evaluation.get("solve_rate"),
-                        "status": t.status, "hardened_from": t.metadata.get("hardened_from")}
+                        "status": t.status, "hardened_from": t.metadata.get("hardened_from"),
+                        "clarified_from": t.metadata.get("clarified_from"),
+                        "ci95": t.evaluation.get("solve_rate_ci95")}
             for t in evaluated
         },
         "yield": round(exported["shipped"] / cfg.n, 3) if cfg.n else 0,
@@ -200,12 +269,16 @@ def print_report(r: dict) -> None:
     print(f"  output       {r['run_dir']}")
     print(f"  funnel       requested {f['requested']} -> generated {f['generated']} -> valid {f['valid']} "
           f"(repaired {f['valid_after_repair']}) -> unique {f['unique']} -> shipped {f['shipped']}")
+    c = r.get("clarify", {})
+    if c.get("attempted"):
+        print(f"  clarify      attempted {c['attempted']} -> valid {c['valid']} -> shipped {c['shipped']}")
     h = r["harden"]
     print(f"  harden       attempted {h['attempted']} -> valid & harder {h['valid']} -> shipped {h['shipped']}")
     print(f"  rejections   {r['rejections'] or '-'}")
     print(f"  calibration  {r['calibration'] or '-'}")
     for task_id, s in r["solve_rates"].items():
-        origin = f"  (hardened from {s['hardened_from']})" if s["hardened_from"] else ""
+        origin = (f"  (hardened from {s['hardened_from']})" if s["hardened_from"]
+                  else f"  (clarified from {s['clarified_from']})" if s.get("clarified_from") else "")
         print(f"     {s['entry_point']:<22} {task_id:<28} solve {s['solve_rate']!s:<5} {s['status']}{origin}")
     g, s = r["generator_usage"], r["solver_usage"]
     print(f"  tokens       generator {g['prompt_tokens'] + g['completion_tokens']:,} "

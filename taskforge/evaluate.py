@@ -58,8 +58,7 @@ async def evaluate(task: Task, llm, sandbox, attempts: int = 5, temperature: flo
             "error": result.error,
             "failing": result.failing[:5],
         }
-        if result.all_passed:
-            record["code"] = code[:8000]  # kept so the harden stage can target it
+        record["code"] = code[:8000]  # passing code feeds the harden stage, failing code the clarify stage
         return record
 
     runs = await asyncio.gather(*(attempt(i) for i in range(attempts)))
