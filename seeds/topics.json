@@ -1,0 +1,32 @@
+{
+  "string-parsing": [
+    "parse a compact configuration or query mini-language with escaping rules",
+    "tokenize and validate a structured identifier format with precise error rules",
+    "format numbers or durations into human-readable strings with rounding edge cases",
+    "split and normalise CSV-like lines with quoting and escaped delimiters"
+  ],
+  "algorithms": [
+    "interval scheduling or merging with half-open boundaries and ties",
+    "ordering or ranking records with multi-key, mixed-direction tie-breaking",
+    "version or identifier comparison with special-case precedence rules",
+    "grid or graph search with obstacles, costs and deterministic tie-breaks"
+  ],
+  "data-structures": [
+    "simulate a cache or queue policy and report the observable trace",
+    "implement an event log with undo/redo and snapshot semantics",
+    "maintain a running aggregate over a sliding window with deletions",
+    "resolve dependencies between named items and detect cycles"
+  ],
+  "dates-and-numbers": [
+    "calendar arithmetic with month-end clamping and leap years using datetime",
+    "money calculations with Decimal rounding and allocation of remainders",
+    "unit conversion with validation and exact rational arithmetic",
+    "rate limiting or billing windows computed from integer timestamps"
+  ],
+  "text-processing": [
+    "diff or patch application on lists of lines with conflict rules",
+    "template rendering with nested placeholders, defaults and escaping",
+    "word wrapping or justification with hyphen and long-word rules",
+    "redact or normalise sensitive tokens in text by precise patterns"
+  ]
+}
