@@ -1,0 +1,24 @@
+# TaskForge
+
+> Python pipeline that generates, validates and calibrates reinforcement learning (RL) coding tasks
+> (prompt + golden solution + hidden tests) so a target model solves each one 10 to 30 percent of the time.
+
+Facts an assistant should not guess: the default `--llm` backend is `fake` (no API calls); all CLI flags and
+defaults are in docs/reference/cli.md, which is generated from the code.
+
+## Docs
+
+- [Tutorial: your first run](docs/tutorials/first-run.md): install and run offline, no API key needed
+- [How to run a real calibration](docs/how-to/real-run.md): Groq generator, Groq or Claude target
+- [How to review task quality](docs/how-to/review-quality.md): fairness audit, human vs AI grading
+- [How to analyze runs with SQL](docs/how-to/analyze-with-sql.md): DuckDB warehouse
+- [The pipeline, stage by stage](docs/explanation/pipeline.md)
+- [Running AI-generated code safely](docs/explanation/sandbox.md)
+- [CLI reference](docs/reference/cli.md): generated from taskforge/cli.py
+- [Output files](docs/reference/output-files.md): report.json, dataset.jsonl, RL environment layout
+
+## Optional
+
+- [Style guide](docs/STYLE_GUIDE.md)
+- [How these docs were written](docs/ai-docs-workflow.md)
+- [Changelog](CHANGELOG.md)

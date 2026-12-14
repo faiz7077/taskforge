@@ -11,3 +11,4 @@ runs/
 *.duckdb.wal
 grading/
 audit.jsonl
+site/

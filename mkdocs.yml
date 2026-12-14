@@ -1,0 +1,29 @@
+site_name: TaskForge
+site_description: Generate, validate and calibrate RL coding tasks.
+repo_url: https://github.com/faiz7077/taskforge
+docs_dir: docs
+exclude_docs: |
+  _workflow/
+strict: true
+theme:
+  name: mkdocs
+nav:
+  - Home: index.md
+  - Tutorial:
+      - Your first run: tutorials/first-run.md
+  - How-to guides:
+      - Run a real calibration: how-to/real-run.md
+      - Review task quality: how-to/review-quality.md
+      - Analyze runs with SQL: how-to/analyze-with-sql.md
+  - Explanation:
+      - The pipeline, stage by stage: explanation/pipeline.md
+      - Running AI-generated code safely: explanation/sandbox.md
+  - Reference:
+      - CLI reference: reference/cli.md
+      - Output files: reference/output-files.md
+  - About these docs:
+      - Style guide: STYLE_GUIDE.md
+      - How these docs were written: ai-docs-workflow.md
+validation:
+  links:
+    not_found: warn

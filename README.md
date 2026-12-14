@@ -21,6 +21,10 @@ seeds ──► GENERATE ──► VALIDATE ──(fail)──► REPAIR ─┐
                                       └──────── re-evaluate ◄────────┘
 ```
 
+**Documentation:** start with the [tutorial](docs/tutorials/first-run.md), or see the [docs index](docs/index.md)
+(how-to guides, explanations, and a [CLI reference generated from the code](docs/reference/cli.md)).
+How the docs were written with AI, and what went wrong: [docs/ai-docs-workflow.md](docs/ai-docs-workflow.md).
+
 ## What each stage does
 
 | Stage | File | What happens |
@@ -87,7 +91,7 @@ the model fails most, and near-miss attempts.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
-.venv/bin/python -m pytest -q                                   # 37 tests, offline
+.venv/bin/python -m pytest -q                                   # 40 tests, offline
 
 # offline demo (FakeLLM over a hand-written bank, incl. 2 deliberately broken tasks)
 .venv/bin/python -m taskforge run --llm fake --n 8 --attempts 10

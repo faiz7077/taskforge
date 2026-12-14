@@ -100,7 +100,8 @@ def _review(args) -> None:
         print(json.dumps(asyncio.run(go()), indent=2))
 
 
-def main(argv: list[str] | None = None) -> None:
+def build_parser() -> argparse.ArgumentParser:
+    """Build the command-line parser. Also used to generate docs/reference/cli.md."""
     p = argparse.ArgumentParser(prog="taskforge", description="Generate, validate and calibrate RL coding tasks.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -166,8 +167,11 @@ def main(argv: list[str] | None = None) -> None:
     wh.add_argument("--runs", default="runs")
     wh.add_argument("--db", default="taskforge.duckdb")
     wh.add_argument("--sql", default=str(Path(__file__).resolve().parent.parent / "sql" / "analysis.sql"))
+    return p
 
-    args = p.parse_args(argv)
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_parser().parse_args(argv)
     if args.cmd == "run" and args.llm == "groq" and args.env_file and not Path(args.env_file).exists():
         args.env_file = None
     if args.cmd in ("run", "validate"):
