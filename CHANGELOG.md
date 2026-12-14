@@ -14,6 +14,10 @@ Dates are when the change was committed.
   command mentioned in the docs must exist. A GitHub Actions workflow runs them and builds the site.
 - `llms.txt`, a plain index of the docs for AI agents and assistants.
 
+### Fixed
+- `pip install -e .` failed on a clean machine ("Multiple top-level packages discovered").
+  `pyproject.toml` now declares the build backend and the `taskforge` package.
+
 ### Changed
 - `cli.main()` now builds its parser through `cli.build_parser()`. Command-line behavior is unchanged.
 

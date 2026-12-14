@@ -69,8 +69,20 @@ The tutorial's sample output was not written from memory: the run was executed
 (`taskforge run --llm fake --n 8 --attempts 10 --sandbox subprocess`) and the summary was pasted from it, and
 both `run_tests.sh` commands were run to confirm the `0.0` and `1.0` rewards.
 
+### 5. "Run the tutorial" on a machine that was already set up
+
+The tutorial's commands were run before publishing, but in a checkout whose virtual environment already
+existed. The first CI run of the docs workflow, on a clean machine, failed at step 1:
+`pip install -e ".[dev]"` stopped with "Multiple top-level packages discovered" because `pyproject.toml`
+never said which folder is the package. Every new reader following the README would have hit this.
+
+**What changed:** `pyproject.toml` now declares the build backend and `packages = ["taskforge"]`, the fix was
+checked with a fresh clone and a fresh virtual environment, and the docs CI installs from scratch on every
+push, so the install step of the tutorial is tested for real.
+
 ## Takeaways
 
 - Give the AI the source of truth, not a summary of it. A README is a summary.
 - Treat any default, count or limit in an AI draft as unverified until checked.
 - When a check fails once, turn it into a test.
+- Test the tutorial on a clean machine, not on the one you built it on.
